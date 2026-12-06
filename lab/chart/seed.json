@@ -40,6 +40,12 @@
           "taskScheduler": true, "spamClassifierTraining": true,
           "metricsCalculate": true, "metricsPush": true, "pushNotifications": true}},
         "listeners": {"@type": "EnableAll"}
+      },
+      "core": {
+        "name": "core",
+        "description": "core: everything but outbound mail",
+        "tasks": {"@type": "DisableSome", "taskTypes": {"outboundMta": true}},
+        "listeners": {"@type": "EnableAll"}
       }
     }}, "roles"],
 
