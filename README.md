@@ -85,6 +85,21 @@ doubled, no unplanned restart, and every chaos scenario recovered. It runs as a 
 stopped run. `SOAK_DAY=1800 SOAK_DAYS=2 CHAOS_AFTER=300` tries it in an
 hour.
 
+`lab/vmcluster/cluster.sh` is the release soak's cluster: three k3s nodes
+and a sink as KVM machines on one host, with no root and no change to the
+host's network. The nodes run Cilium in place of flannel and kube-proxy,
+and its egress gateway sends the server's outbound mail from one address.
+The sink machine stands in for the internet: mail in reaches the mail
+Service through it with a PROXY v2 header, and it takes mail out only from
+the egress address, so mail that skips the gateway counts as lost.
+`cluster.sh up`, then `cluster.sh install` (the data layer and the chart,
+through `e2e.sh`), then the soak with `lab/vmcluster/soak.env` sourced. On
+these machines a day's faults can include pulling a node's plug for ten
+minutes (`node-off`) and a rolling upgrade (`rolling-upgrade`). It needs a
+Debian 13 cloud image, k3s's binary and airgap images, and Cilium's chart,
+cached under `~/.cache/inbuxa-lab` (the header of `cluster.sh` says where),
+and about 19 GB of memory.
+
 `lab/report.sh` is for release-candidate testers on their own cluster: the
 Kubernetes version and distribution, the nodes' OS, kernel, runtime and
 architecture, the network plugin and load balancer, the Pod Security level

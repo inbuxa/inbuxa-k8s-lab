@@ -31,6 +31,13 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
 lb = sys.argv[1]
+
+
+def port(n):
+    """The mail Service's port n, or where MAIL_PORTS ("25=12525,...") says it
+    is reached instead (the soak cluster, through its sink machine)."""
+    m = dict(p.split("=") for p in os.environ.get("MAIL_PORTS", "").split(",") if p)
+    return int(m.get(str(n), n))
 account = os.environ["ACCOUNT"]
 password = open(os.environ["PASSWORD_FILE"]).read().strip()
 state_dir = os.environ["STATE"]
@@ -114,7 +121,7 @@ def inbound():
         # As an MTA waits (RFC 5321 4.5.3.2); see chart/mailflow.py
         s = smtplib.SMTP(timeout=20)
         try:
-            s.connect(lb, 25)
+            s.connect(lb, port(25))
             s.sock.settimeout(300)
             s.send_message(msg)
         finally:
@@ -136,7 +143,7 @@ def outbound():
         n = S["outbound"]["next"]
     msg = message(account, f"soak-{n % SINK_SPREAD}@sink.test", f"soak {run} out {n}")
     try:
-        s = smtplib.SMTP_SSL(lb, 465, context=tls, timeout=20)
+        s = smtplib.SMTP_SSL(lb, port(465), context=tls, timeout=20)
         try:
             s.sock.settimeout(300)
             s.login(account, password)
@@ -160,7 +167,7 @@ SUBJECT = re.compile(rf"soak {run} in (\d+)")
 
 def verify():
     try:
-        m = imaplib.IMAP4_SSL(lb, 993, ssl_context=tls, timeout=60)
+        m = imaplib.IMAP4_SSL(lb, port(993), ssl_context=tls, timeout=60)
     except OSError as e:
         event("verify", f"connect: {e}")
         return
@@ -224,7 +231,7 @@ def idle(i):
     while True:
         sock = None
         try:
-            raw = socket.create_connection((lb, 993), timeout=30)
+            raw = socket.create_connection((lb, port(993)), timeout=30)
             sock = tls.wrap_socket(raw, server_hostname="mail.lab.test")
             f = sock.makefile("rb")
 

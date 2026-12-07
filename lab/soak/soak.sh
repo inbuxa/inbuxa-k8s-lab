@@ -34,10 +34,12 @@ export STATE="${SOAK_DIR:-$LAB_STATE/soak}"
 export SOAK_DAY="${SOAK_DAY:-86400}"
 SOAK_DAYS="${SOAK_DAYS:-7}"
 CHAOS_AFTER="${CHAOS_AFTER:-7200}"
-SCENARIOS=(pod-kill drain pg-failover nats-restart s3-outage pod-kill drain)
+# Day by day; SOAK_SCENARIOS (space-separated, + joins several in a day)
+# changes them, as vmcluster/soak.env does
+read -r -a SCENARIOS <<<"${SOAK_SCENARIOS:-pod-kill drain pg-failover nats-restart s3-outage pod-kill drain}"
 UNIT=inbuxa-soak
 fail() { echo "!! $*" >&2; exit 1; }
-lb() { "${K[@]}" -n inbuxa get svc inbuxa-mail -o jsonpath='{.status.loadBalancer.ingress[0].ip}'; }
+lb() { [ -n "${LB_ADDR:-}" ] && { echo "$LB_ADDR"; return; }; "${K[@]}" -n inbuxa get svc inbuxa-mail -o jsonpath='{.status.loadBalancer.ingress[0].ip}'; }
 
 tabs_pod() {
   "${K[@]}" create namespace lab-soak --dry-run=client -o yaml | "${K[@]}" apply -f - >/dev/null
@@ -94,7 +96,13 @@ start() {
   fi
   echo "== the webmail tabs"
   tabs_pod
-  systemd-run --user --unit "$UNIT" --collect --quiet \
+  # The soak cluster's settings (vmcluster/soak.env), when they're set
+  local extra=() v
+  for v in KUBECONFIG LB_ADDR MAIL_PORTS SINK_HOST SINK_LB_IP SOAK_SCENARIOS NODE_SH NODE_POWER \
+           NODE_OFF_FROM NODE_OFF_FOR UPGRADE_TO CHART; do
+    [ -n "${!v:-}" ] && extra+=("--setenv=$v=${!v}")
+  done
+  systemd-run --user --unit "$UNIT" --collect --quiet "${extra[@]}" \
     --setenv=KCTX="$KCTX" --setenv=SOAK_DIR="$STATE" --setenv=SOAK_DAY="$SOAK_DAY" \
     --setenv=SOAK_DAYS="$SOAK_DAYS" --setenv=CHAOS_AFTER="$CHAOS_AFTER" --setenv=LAB_STATE="$LAB_STATE" \
     --setenv=PATH="$PATH" --setenv=HOME="$HOME" \
@@ -136,7 +144,7 @@ run() {
       local sc="${SCENARIOS[$(( (day - 1) % ${#SCENARIOS[@]} ))]}" t0 rc
       t0=$(date +%s)
       printf '{"day": %d, "scenario": "%s", "start": %d}\n' "$day" "$sc" "$t0" >>"$STATE/chaos.jsonl"
-      SCENARIOS="$sc" STATE="$LAB_STATE" PORTS=18180 "$HERE/../chart/chaos-test.sh" >"$STATE/chaos-day-$day.log" 2>&1
+      SCENARIOS="${sc//+/ }" STATE="$LAB_STATE" PORTS=18180 "$HERE/../chart/chaos-test.sh" >"$STATE/chaos-day-$day.log" 2>&1
       rc=$?
       python3 - "$STATE/chaos.jsonl" "$day" "$rc" "$(date +%s)" <<'PY'
 import json, sys

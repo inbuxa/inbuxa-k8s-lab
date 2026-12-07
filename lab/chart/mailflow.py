@@ -17,6 +17,13 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
 lb = sys.argv[1]
+
+
+def port(n):
+    """The mail Service's port n, or where MAIL_PORTS ("25=12525,...") says it
+    is reached instead (the soak cluster, through its sink machine)."""
+    m = dict(p.split("=") for p in os.environ.get("MAIL_PORTS", "").split(",") if p)
+    return int(m.get(str(n), n))
 account = os.environ["ACCOUNT"]
 password = open(os.environ["PASSWORD_FILE"]).read().strip()
 stop = os.environ["STOP_FILE"]
@@ -41,7 +48,7 @@ def send(n):
     # to the end of DATA and sending again is how a sender makes duplicates.
     s = smtplib.SMTP(timeout=20)
     try:
-        s.connect(lb, 25)
+        s.connect(lb, port(25))
         s.sock.settimeout(300)
         s.ehlo_or_helo_if_needed()
         code, resp = s.mail(msg["From"])
@@ -94,7 +101,7 @@ sent_for = time.time() - started
 def count():
     """How many times each message number of this run is in the account."""
     seen = {}
-    m = imaplib.IMAP4_SSL(lb, 993, ssl_context=tls, timeout=30)
+    m = imaplib.IMAP4_SSL(lb, port(993), ssl_context=tls, timeout=30)
     try:
         m.login(account, password)
         _, boxes = m.list()

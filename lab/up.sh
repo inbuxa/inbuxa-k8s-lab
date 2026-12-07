@@ -2,6 +2,10 @@
 # Bring up the lab: a kind cluster with the data layer inbuxa needs
 # (PostgreSQL via CloudNativePG, NATS, Garage for S3), plus the Secrets the
 # server reads, in namespace "inbuxa". Prints how long each part took.
+#
+# LAB_CLUSTER=existing uses the cluster KCTX names instead of making a kind
+# one (vmcluster/cluster.sh), with MetalLB handing out LB_POOL (a-b) on
+# LB_INTERFACE.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=versions.env
@@ -17,14 +21,25 @@ helm repo add metallb https://metallb.github.io/metallb --force-update >/dev/nul
 helm repo add kyverno https://kyverno.github.io/kyverno/ --force-update >/dev/null
 helm repo update >/dev/null
 
-step "kind cluster"
-# KIND_NODE_IMAGE picks the Kubernetes version (CI's matrix); unset, kind's own
-kind get clusters 2>/dev/null | grep -qx "$KIND_CLUSTER" ||
-  kind create cluster --name "$KIND_CLUSTER" --config "$here/kind.yaml" --wait 120s \
-    ${KIND_NODE_IMAGE:+--image "$KIND_NODE_IMAGE"}
-kubectl config use-context "kind-$KIND_CLUSTER" >/dev/null
+KCTX="${KCTX:-kind-$KIND_CLUSTER}"
+kubectl() { command kubectl --context "$KCTX" "$@"; }
+helm() { command helm --kube-context "$KCTX" "$@"; }
+existing() { [ "${LAB_CLUSTER:-kind}" = existing ]; }
+
+if existing; then
+  step "the cluster: $KCTX"
+  kubectl get nodes >/dev/null
+else
+  step "kind cluster"
+  # KIND_NODE_IMAGE picks the Kubernetes version (CI's matrix); unset, kind's own
+  kind get clusters 2>/dev/null | grep -qx "$KIND_CLUSTER" ||
+    kind create cluster --name "$KIND_CLUSTER" --config "$here/kind.yaml" --wait 120s \
+      ${KIND_NODE_IMAGE:+--image "$KIND_NODE_IMAGE"}
+  command kubectl config use-context "kind-$KIND_CLUSTER" >/dev/null
+fi
 for ns in data inbuxa; do kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null; done
 
+if ! existing; then
 step "Docker Hub images: pulled once, loaded into the nodes"
 # Docker Hub limits anonymous pulls per address, and four nodes each pulling
 # NATS and Garage could run out on a shared CI address (NATS stuck in
@@ -54,6 +69,7 @@ for image in $(hub_images | sed -E 's|^docker\.io/||' | grep -vE '^[^/]+\.[^/]+/
   fi
 done
 rm -f "$archive"
+fi
 # inbuxa's pods run under Pod Security "restricted", enforced (K-C4), and
 # the lab's own policies (policy/defaults.yaml, K-L3)
 kubectl label --overwrite namespace inbuxa inbuxa.org/policy=enforce \
@@ -63,9 +79,20 @@ step "MetalLB"
 # LoadBalancer addresses from the top of kind's Docker network, which the
 # host reaches: computed, since that network's subnet differs by machine
 helm upgrade --install metallb metallb/metallb --version "$METALLB_CHART" -n metallb-system --create-namespace --wait >/dev/null
-subnet=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' | tr ' ' '\n' | grep -v ':' | head -1)
-pool=$(python3 -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1]); print(f"{n.broadcast_address-55}-{n.broadcast_address-5}")' "$subnet")
-sed "s|172.19.255.200-172.19.255.250|$pool|" "$here/network/metallb-pool.yaml" | kubectl apply -f - >/dev/null
+if existing; then
+  pool="${LB_POOL:?LB_POOL (first-last) for MetalLB}" subnet="${LB_INTERFACE:-any interface}"
+else
+  subnet=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}' | tr ' ' '\n' | grep -v ':' | head -1)
+  pool=$(python3 -c 'import ipaddress,sys; n=ipaddress.ip_network(sys.argv[1]); print(f"{n.broadcast_address-55}-{n.broadcast_address-5}")' "$subnet")
+fi
+# MetalLB's webhook answers a little after --wait returns
+for i in $(seq 1 30); do
+  sed -e "s|172.19.255.200-172.19.255.250|$pool|" \
+      -e "s|^  ipAddressPools: \[lab\]$|  ipAddressPools: [lab]${LB_INTERFACE:+\\n  interfaces: [$LB_INTERFACE]}|" \
+      "$here/network/metallb-pool.yaml" | kubectl apply -f - >/dev/null 2>&1 && break
+  [ "$i" = 30 ] && { echo "!! MetalLB never took the pool" >&2; exit 1; }
+  sleep 3
+done
 echo "   LoadBalancer pool $pool ($subnet)"
 
 step "Kyverno"

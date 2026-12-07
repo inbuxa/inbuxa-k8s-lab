@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Coffey Labs LLC
+# SPDX-License-Identifier: Apache-2.0
+#
+# The chart on the soak cluster, on top of chart/values-lab.yaml and
+# chart/values-frontends.yaml: the mail Service at a fixed address on the
+# segment, taking PROXY v2 from the sink machine only (cluster.sh).
+server:
+  services:
+    mail:
+      annotations:
+        metallb.io/loadBalancerIPs: 10.77.0.100
+      proxyProtocol:
+        enabled: true
+        trustedNetworks: [10.77.0.20/32]

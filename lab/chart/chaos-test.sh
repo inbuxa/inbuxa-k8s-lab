@@ -14,9 +14,18 @@
 #   nats-restart  NATS restarted, one pod at a time
 #   s3-outage     Garage frozen for 60 s (SIGSTOP; requests hang, as a
 #                 stuck S3 does), then thawed
+#   node-off      on the soak cluster only (NODE_POWER, vmcluster/): a node
+#                 from NODE_OFF_FROM without Garage on it has its plug
+#                 pulled for NODE_OFF_FOR seconds (600), then starts again
+#   rolling-upgrade
+#                 the chart upgraded to server UPGRADE_TO (CHART, the chart's
+#                 directory) or, with no UPGRADE_TO, every Deployment rolled
 #
 #   lab/chart/chaos-test.sh
 #   SCENARIOS="pg-failover s3-outage" lab/chart/chaos-test.sh
+#
+# KCTX picks another cluster than the kind lab; NODE_SH runs a command on
+# one of its nodes (cluster.sh sh), in place of docker exec into kind's.
 #
 # On the lab's seeded install; ends with chart/mailcheck.sh, so everything
 # still works after the lot. The drain skips the nodes with the PostgreSQL
@@ -26,22 +35,25 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 . ../versions.env
-KCTX="kind-$KIND_CLUSTER"
+KCTX="${KCTX:-kind-$KIND_CLUSTER}"
 K=(kubectl --context "$KCTX")
 STATE="${STATE:-$HOME/.cache/inbuxa-lab}"
 SCENARIOS="${SCENARIOS:-pod-kill drain pg-failover nats-restart s3-outage}"
 WORK="$(mktemp -d)"
-FLOW="" CORDONED="" FROZEN=""
+FLOW="" CORDONED="" FROZEN="" UNPLUGGED=""
 cleanup() {
   [ -n "$FLOW" ] && kill "$FLOW" 2>/dev/null || true
   [ -n "$CORDONED" ] && "${K[@]}" uncordon "$CORDONED" >/dev/null 2>&1 || true
-  [ -n "$FROZEN" ] && docker exec "$FROZEN" sh -c 'kill -CONT $(pgrep -x garage)' 2>/dev/null || true
+  [ -n "$FROZEN" ] && node_sh "$FROZEN" 'kill -CONT $(pgrep -x garage)' 2>/dev/null || true
+  [ -n "$UNPLUGGED" ] && $NODE_POWER on "$UNPLUGGED" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 fail() { echo "!! $*" >&2; exit 1; }
 
-lb() { "${K[@]}" -n inbuxa get svc inbuxa-mail -o jsonpath='{.status.loadBalancer.ingress[0].ip}'; }
+lb() { [ -n "${LB_ADDR:-}" ] && { echo "$LB_ADDR"; return; }; "${K[@]}" -n inbuxa get svc inbuxa-mail -o jsonpath='{.status.loadBalancer.ingress[0].ip}'; }
+# A shell command on a node: kind's are containers here
+node_sh() { if [ -n "${NODE_SH:-}" ]; then $NODE_SH "$1" "$2"; else docker exec "$1" sh -c "$2"; fi; }
 # The server back to full strength: every Deployment rolled out and ready
 healthy() {
   for d in front mta core; do
@@ -110,12 +122,50 @@ s3_outage() {
   node="$(garage_node)"
   echo "   freezing Garage on $node for 60 s"
   FROZEN="$node"
-  docker exec "$node" sh -c 'kill -STOP $(pgrep -x garage)'
+  node_sh "$node" 'kill -STOP $(pgrep -x garage)'
   sleep 60
-  docker exec "$node" sh -c 'kill -CONT $(pgrep -x garage)'
+  node_sh "$node" 'kill -CONT $(pgrep -x garage)'
   FROZEN=""
   echo "   thawed"
   healthy
+}
+
+node_off() {
+  [ -n "${NODE_POWER:-}" ] || { echo "   needs NODE_POWER (the soak cluster's cluster.sh)"; return 1; }
+  local garage node
+  garage="$(garage_node)"
+  # Garage keeps its data in an emptyDir: a pod moved off a dead node would
+  # start empty, so its node keeps power
+  node="$(tr ' ' '\n' <<<"${NODE_OFF_FROM:-}" | grep -vxF "$garage" | grep . | shuf -n1 || true)"
+  [ -n "$node" ] || { echo "   no node in NODE_OFF_FROM without Garage; skipped"; return 0; }
+  echo "   pulling the plug on $node for ${NODE_OFF_FOR:-600} s (Garage is on $garage)"
+  UNPLUGGED="$node"
+  $NODE_POWER off "$node" >/dev/null
+  sleep "${NODE_OFF_FOR:-600}"
+  $NODE_POWER on "$node" >/dev/null
+  UNPLUGGED=""
+  "${K[@]}" wait node "$node" --for=condition=Ready --timeout=600s >/dev/null
+  echo "   $node back"
+  data_ready
+  healthy
+}
+
+rolling_upgrade() {
+  if [ -n "${UPGRADE_TO:-}" ]; then
+    echo "   upgrading the server to $UPGRADE_TO"
+    helm --kube-context "$KCTX" -n inbuxa upgrade inbuxa "${CHART:?CHART, the chart directory}" --reuse-values \
+      --set server.image.tag="$UPGRADE_TO" --wait --timeout 20m >/dev/null
+  else
+    echo "   no UPGRADE_TO: rolling every Deployment on the same images"
+    for d in front mta core webmail console; do
+      "${K[@]}" -n inbuxa rollout restart "deploy/inbuxa-$d" >/dev/null 2>&1 || true
+    done
+    sleep 5
+  fi
+  healthy
+  for d in webmail console; do
+    "${K[@]}" -n inbuxa rollout status "deploy/inbuxa-$d" --timeout=300s >/dev/null 2>&1 || true
+  done
 }
 
 declare -A RESULT TOOK

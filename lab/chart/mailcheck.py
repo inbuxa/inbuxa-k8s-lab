@@ -30,11 +30,19 @@ from email.utils import formatdate, make_msgid
 
 lb, http_base, alice_pw_file, admin_pw_file = sys.argv[1:5]
 KCTX = os.environ.get("KCTX", "kind-inbuxa-lab")
+
+
+def port(n):
+    """The mail Service's port n, or where MAIL_PORTS ("25=12525,...") says it
+    is reached instead (the soak cluster, through its sink machine)."""
+    m = dict(p.split("=") for p in os.environ.get("MAIL_PORTS", "").split(",") if p)
+    return int(m.get(str(n), n))
 ALICE = "alice@lab.test"
 alice_pw = open(alice_pw_file).read().strip()
 admin_pw = open(admin_pw_file).read().strip()
 run = uuid.uuid4().hex[:10]
-SINK = "sink.lab-sink.svc.cluster.local"
+# SINK_HOST: the soak cluster reaches the sink from outside (vmcluster/)
+SINK = os.environ.get("SINK_HOST", "sink.lab-sink.svc.cluster.local")
 tls = ssl.create_default_context()
 tls.check_hostname = False
 tls.verify_mode = ssl.CERT_NONE
@@ -136,7 +144,7 @@ sent = {}
 def smtp_in():
     # A sender domain of its own: the default throttle allows 25 an hour
     # from one sender domain to one recipient
-    with smtplib.SMTP(lb, 25, timeout=30) as s:
+    with smtplib.SMTP(lb, port(25), timeout=30) as s:
         s.send_message(message(f"lab-sender@{run}.sender.test", ALICE, f"{SUBJECT} in"))
     sent["in"] = f"{SUBJECT} in"
     return "accepted on 25"
@@ -145,7 +153,7 @@ def smtp_in():
 @check("submission")
 def submission():
     ensure_sink_route()
-    with smtplib.SMTP_SSL(lb, 465, timeout=30, context=tls) as s:
+    with smtplib.SMTP_SSL(lb, port(465), timeout=30, context=tls) as s:
         s.login(ALICE, alice_pw)
         s.send_message(message(ALICE, ALICE, f"{SUBJECT} self"))
         s.send_message(message(ALICE, "probe@sink.test", f"{SUBJECT} out"))
@@ -155,7 +163,7 @@ def submission():
 
 def imap_find():
     found = {}
-    m = imaplib.IMAP4_SSL(lb, 993, ssl_context=tls, timeout=30)
+    m = imaplib.IMAP4_SSL(lb, port(993), ssl_context=tls, timeout=30)
     try:
         m.login(ALICE, alice_pw)
         _, boxes = m.list()
