@@ -20,7 +20,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/../versions.env"
-KCTX="kind-$KIND_CLUSTER"
+KCTX="${KCTX:-kind-$KIND_CLUSTER}"
 K=(kubectl --context "$KCTX" -n inbuxa)
 STATE="${STATE:-$HOME/.cache/inbuxa-lab}"
 P="${PORTS:-18080}"
@@ -31,9 +31,16 @@ fail() { echo "!! $*" >&2; exit 1; }
 echo "== the outside mail server"
 sed "s|image: IMAGE|image: $PG_IMAGE|" "$here/mail-sink.yaml" | kubectl --context "$KCTX" apply -f - >/dev/null
 kubectl --context "$KCTX" -n lab-sink rollout status deploy/sink --timeout=180s >/dev/null
+# On the soak cluster the sink is reached from outside, through the sink
+# machine (vmcluster/cluster.sh), so it gets an address of its own
+if [ -n "${SINK_LB_IP:-}" ]; then
+  kubectl --context "$KCTX" -n lab-sink patch svc sink --type merge -p \
+    "{\"metadata\": {\"annotations\": {\"metallb.io/loadBalancerIPs\": \"$SINK_LB_IP\"}}, \"spec\": {\"type\": \"LoadBalancer\"}}" >/dev/null
+fi
 
-lb=""
+lb="${LB_ADDR:-}"
 for _ in $(seq 1 30); do
+  [ -n "$lb" ] && break
   lb="$("${K[@]}" get svc inbuxa-mail -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
   [ -n "$lb" ] && break
   sleep 2

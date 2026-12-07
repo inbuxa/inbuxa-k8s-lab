@@ -29,6 +29,11 @@
 #   CHART_REPO=path lab/e2e.sh
 #   KIND_NODE_IMAGE=kindest/node:v1.35.8 lab/e2e.sh   # lab/kubernetes.json lists the three CI runs
 #
+# On a cluster that's already there (LAB_CLUSTER=existing, the context
+# KCTX; see up.sh), E2E_VALUES adds values files (space-separated) and
+# E2E_INSTALL_ONLY=1 stops after the client checks: vmcluster/cluster.sh
+# install does both.
+#
 # Prints a summary, also to $GITHUB_STEP_SUMMARY when it's set, and on a
 # failure what the pods and events were.
 set -euo pipefail
@@ -39,7 +44,10 @@ CHART_REPO="${CHART_REPO:-$here/../../inbuxa-charts}"
 CHART="$CHART_REPO/charts/inbuxa"
 SUITE="$CHART_REPO/release/suite.yaml"
 STATE="${STATE:-$HOME/.cache/inbuxa-lab}"
-K=(kubectl --context "kind-$KIND_CLUSTER" -n inbuxa)
+export KCTX="${KCTX:-kind-$KIND_CLUSTER}"
+K=(kubectl --context "$KCTX" -n inbuxa)
+EXTRA=()
+for f in ${E2E_VALUES:-}; do EXTRA+=(-f "$f"); done
 P="${PORTS:-18080}"
 t0=$SECONDS
 SUMMARY=()
@@ -55,7 +63,7 @@ on_exit() {
   if [ "$rc" != 0 ]; then
     SUMMARY+=("| **failed** | after $(( SECONDS - t0 ))s |")
     echo "== failed: pods and events"
-    kubectl --context "kind-$KIND_CLUSTER" get pods -A -o wide 2>/dev/null || true
+    kubectl --context "$KCTX" get pods -A -o wide 2>/dev/null || true
     "${K[@]}" get events --sort-by=.lastTimestamp 2>/dev/null | tail -40 || true
     "${K[@]}" logs -l app.kubernetes.io/component=server --tail=30 --prefix --max-log-requests=20 2>/dev/null | grep -v '^\s*$' | tail -60 || true
   fi
@@ -103,8 +111,8 @@ if [ -n "${INSTALL_WITH:-}" ]; then
 else
   echo "== the chart: seeded, two replicas of everything"
   s=$SECONDS
-  helm --kube-context "kind-$KIND_CLUSTER" -n inbuxa upgrade --install inbuxa "$CHART" \
-    -f "$here/chart/values-lab.yaml" -f "$here/chart/values-frontends.yaml" \
+  helm --kube-context "$KCTX" -n inbuxa upgrade --install inbuxa "$CHART" \
+    -f "$here/chart/values-lab.yaml" -f "$here/chart/values-frontends.yaml" "${EXTRA[@]}" \
     --set server.image.repository=ghcr.io/inbuxa/inbuxa-server --set server.image.tag="$SERVER" \
     --set server.image.pullPolicy=IfNotPresent \
     --set webmail.image.repository=ghcr.io/inbuxa/inbuxa-webmail --set webmail.image.tag="$WEBMAIL" \
@@ -120,6 +128,11 @@ echo "== the client checks (chart/mailcheck.sh)"
 s=$SECONDS
 PORTS="$P" STATE="$STATE" "$here/chart/mailcheck.sh"
 lap "mail (SMTP in, submission, IMAP, JMAP, SMTP out), CalDAV, CardDAV, webmail, console" "$s"
+if [ -n "${E2E_INSTALL_ONLY:-}" ]; then
+  lap "**total**"
+  echo "== installed and checked in $(( SECONDS - t0 ))s"
+  exit 0
+fi
 
 echo "== the singleton roles on two core pods (chart/singleton-test.sh)"
 s=$SECONDS
