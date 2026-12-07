@@ -65,7 +65,7 @@ say() { printf '== %s\n' "$*"; }
 fail() { echo "!! $*" >&2; exit 1; }
 known() { [ -n "${IP[$1]:-}" ] || fail "no machine $1 (soak-1, soak-2, soak-3, soak-sink)"; }
 pidfile() { echo "$VMDIR/$1/qemu.pid"; }
-running() { [ -f "$(pidfile "$1")" ] && kill -0 "$(cat "$(pidfile "$1")")" 2>/dev/null; }
+running() { local p; p="$(cat "$(pidfile "$1")" 2>/dev/null)" && kill -0 "$p" 2>/dev/null; }
 ssh_() {
   local m="$1"; shift
   ssh -i "$VMDIR/id_ed25519" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
