@@ -85,8 +85,11 @@ lap "kind, Kyverno, MetalLB, CloudNativePG, NATS, Garage" "$s"
 echo "== the seed's passwords and setup"
 umask 077
 new_password() { python3 -c 'import secrets; print(secrets.token_urlsafe(24))'; }
-new_password > "$STATE/admin.password"
-new_password > "$STATE/alice.password"
+# Kept when they exist: the server reads the seed only into a new store, so
+# a second install on the same store (the soak cluster's) still signs in
+# with the first passwords
+[ -s "$STATE/admin.password" ] || new_password > "$STATE/admin.password"
+[ -s "$STATE/alice.password" ] || new_password > "$STATE/alice.password"
 "${K[@]}" get secret inbuxa-s3 -o jsonpath='{.data.access-key}' | base64 -d > "$STATE/s3-access-key"
 "${K[@]}" create secret generic inbuxa-seed \
   --from-file=admin-password="$STATE/admin.password" \
