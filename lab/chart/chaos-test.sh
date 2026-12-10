@@ -141,6 +141,15 @@ node_off() {
   echo "   pulling the plug on $node for ${NODE_OFF_FOR:-600} s (Garage is on $garage)"
   UNPLUGGED="$node"
   $NODE_POWER off "$node" >/dev/null
+  # The node has to drop out, or nothing was unplugged (a cluster.sh that
+  # looks for the machines in the wrong place says nothing and exits 0)
+  local t gone=""
+  for t in $(seq 1 24); do
+    sleep 5
+    [ "$("${K[@]}" get node "$node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" = True ] || { gone=1; break; }
+  done
+  [ -n "$gone" ] || { echo "   $node still Ready 2 min after the plug: it never went off"; return 1; }
+  echo "   $node NotReady after ~$(( t * 5 )) s"
   sleep "${NODE_OFF_FOR:-600}"
   $NODE_POWER on "$node" >/dev/null
   UNPLUGGED=""
