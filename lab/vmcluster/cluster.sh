@@ -153,7 +153,14 @@ start() { # <machine>
     mem="$SINK_MEM" cpus=1
     fwd="$fwd,hostfwd=tcp:127.0.0.1:12525-:25,hostfwd=tcp:127.0.0.1:12465-:465,hostfwd=tcp:127.0.0.1:12993-:993"
   fi
-  qemu-system-x86_64 -name "$m" -enable-kvm -cpu host -m "$mem" -smp "$cpus" \
+  # Each machine in its own systemd scope when there's a user manager: a
+  # machine started from a service (the soak's node-off, a boot-time
+  # starter) would otherwise die with that service's cgroup when it ends
+  local scope=()
+  if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+    scope=(systemd-run --user --scope --quiet --collect --unit "inbuxa-vm-$m-$(date +%s)")
+  fi
+  "${scope[@]}" qemu-system-x86_64 -name "$m" -enable-kvm -cpu host -m "$mem" -smp "$cpus" \
     -drive "file=$d/disk.qcow2,if=virtio,format=qcow2" \
     -drive "file=$d/seed.iso,if=virtio,format=raw,readonly=on" \
     -netdev "user,id=n0,$fwd" -device "virtio-net-pci,netdev=n0,mac=52:54:00:77:01:${MACN[$m]}" \
