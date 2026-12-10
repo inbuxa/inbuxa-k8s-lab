@@ -98,8 +98,9 @@ start() {
   tabs_pod
   # The soak cluster's settings (vmcluster/soak.env), when they're set
   local extra=() v
+  # VMDIR too: NODE_SH and NODE_POWER (cluster.sh) find the machines there
   for v in KUBECONFIG LB_ADDR MAIL_PORTS SINK_HOST SINK_LB_IP SOAK_SCENARIOS NODE_SH NODE_POWER \
-           NODE_OFF_FROM NODE_OFF_FOR UPGRADE_TO CHART; do
+           NODE_OFF_FROM NODE_OFF_FOR UPGRADE_TO CHART VMDIR; do
     [ -n "${!v:-}" ] && extra+=("--setenv=$v=${!v}")
   done
   systemd-run --user --unit "$UNIT" --collect --quiet "${extra[@]}" \
