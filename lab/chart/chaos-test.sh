@@ -80,12 +80,25 @@ pod_kill() {
 }
 
 drain() {
-  local avoid node
-  avoid="$(node_of data "$(primary)") $(garage_node)"
-  node="$("${K[@]}" -n inbuxa get pods -l app.kubernetes.io/component=server -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' \
-    | sort | uniq -c | sort -rn | awk '{print $2}' | grep -vxF -f <(tr ' ' '\n' <<<"$avoid") | head -1 || true)"
-  [ -n "$node" ] || { echo "   no node to drain without the PostgreSQL primary or Garage; skipped"; return 0; }
-  echo "   draining $node (not $avoid)"
+  local garage pnode node servers
+  garage="$(garage_node)"
+  pnode="$(node_of data "$(primary)")"
+  # A node with server pods, busiest first, never Garage's (its data is in
+  # an emptyDir). The PostgreSQL primary's node only when no other has server
+  # pods: a cluster that lost a node keeps its server pods where they moved,
+  # and on three nodes that can leave no other pick (the operator moves the
+  # primary off a cordoned node). Then any node but Garage's.
+  servers="$("${K[@]}" -n inbuxa get pods -l app.kubernetes.io/component=server -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' \
+    | sort | uniq -c | sort -rn | awk '{print $2}' | grep -vxF "$garage" || true)"
+  node="$(grep -vxF "$pnode" <<<"$servers" | head -1 || true)"
+  [ -n "$node" ] || node="$(head -1 <<<"$servers")"
+  [ -n "$node" ] || node="$("${K[@]}" get nodes -o name | sed 's|^node/||' | grep -vxF "$garage" | head -1 || true)"
+  [ -n "$node" ] || { echo "   no node to drain but Garage's; skipped"; return 0; }
+  if [ "$node" = "$pnode" ]; then
+    echo "   draining $node, with the PostgreSQL primary on it (Garage is on $garage)"
+  else
+    echo "   draining $node (Garage is on $garage, the PostgreSQL primary on $pnode)"
+  fi
   CORDONED="$node"
   "${K[@]}" drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=300s >/dev/null 2>"$WORK/drain.err" \
     || { cat "$WORK/drain.err" >&2; return 1; }
