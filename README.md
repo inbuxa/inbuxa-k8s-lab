@@ -79,7 +79,10 @@ from this host, through the load balancer), and three webmail tabs in a pod.
 Each day ends with a report (`day-N.md` in `~/.cache/inbuxa-lab/soak`):
 mail sent, arrived, late, lost or doubled, IDLE notices and drops, webmail
 failures, and every pod restart or replacement, planned (during chaos) or
-not. `report.md` sums up the run. It passes with no message lost or
+not. `report.md` sums up the run, and the run's history is kept from its
+first minute: every total at the start of each hour (`hourly.jsonl`) and
+each node's and pod's CPU and memory every five minutes (`resources.jsonl`,
+when the cluster has the metrics API). It passes with no message lost or
 doubled, no unplanned restart, and every chaos scenario recovered. It runs as a systemd user unit, so
 `soak.sh status` and `stop` work from any shell, and `start` resumes a
 stopped run. `SOAK_DAY=1800 SOAK_DAYS=2 CHAOS_AFTER=300` tries it in an
@@ -92,6 +95,8 @@ and its egress gateway sends the server's outbound mail from one address.
 The sink machine stands in for the internet: mail in reaches the mail
 Service through it with a PROXY v2 header, and it takes mail out only from
 the egress address, so mail that skips the gateway counts as lost.
+`cluster.sh up` runs CoreDNS on two nodes, as a single copy takes the
+cluster's DNS with it when its node loses power.
 `cluster.sh up`, then `cluster.sh install` (the data layer and the chart,
 through `e2e.sh`), then the soak with `lab/vmcluster/soak.env` sourced. On
 these machines a day's faults can include pulling a node's plug for ten

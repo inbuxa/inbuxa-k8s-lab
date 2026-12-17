@@ -10,6 +10,18 @@ spec:
   imageName: ghcr.io/cloudnative-pg/postgresql:17
   storage:
     size: 2Gi
+  # Connections: the server's pods each open a pool of up to
+  # poolMaxConnections (chart/values-lab.yaml, 12): 6 pods, 72. When a node
+  # is lost, the replacement pods open their pools while the dead pods'
+  # connections still hold slots, so there's room for twice that. Keepalives
+  # find a dead client in about two minutes rather than the system's two
+  # hours, and give its slots back.
+  postgresql:
+    parameters:
+      max_connections: "200"
+      tcp_keepalives_idle: "60"
+      tcp_keepalives_interval: "10"
+      tcp_keepalives_count: "6"
   bootstrap:
     initdb:
       database: inbuxa

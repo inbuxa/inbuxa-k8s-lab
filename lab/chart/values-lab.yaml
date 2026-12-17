@@ -13,7 +13,9 @@ server:
     authUsername: inbuxa
     authSecret: {"@type": File, filePath: /etc/inbuxa/secrets/pg-password}
     useTls: false
-    poolMaxConnections: 20
+    # Per pod: 6 pods x 12 = 72, twice that during a node loss, under the
+    # lab PostgreSQL's 200 (data-layer/postgres.yaml)
+    poolMaxConnections: 12
   secretMounts:
     - secretName: inbuxa-data
       items: [{key: pg-password, path: pg-password}, {key: nats-password, path: nats-password}]
