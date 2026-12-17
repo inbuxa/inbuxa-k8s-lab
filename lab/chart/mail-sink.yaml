@@ -6,6 +6,12 @@
 # its log, for mailcheck.py to find. mailcheck.sh routes the domain
 # sink.test here (a Relay route), so nothing leaves the cluster.
 #
+# The same lines go to /data/received.jsonl, on a volume of its own, for the
+# soak (soak/soak-watch.py): a pod's log goes with the pod, and a chaos run
+# can drain or power off the node the sink is on before anything has read
+# what it took. The volume is on one node; while that node is away, the
+# server keeps the mail queued and sends it when the sink is back.
+#
 # Plain Python 3.9 in the CloudNativePG PostgreSQL image (IMAGE, from
 # versions.env), which the cluster already has, so no new image. Own
 # namespace, outside the inbuxa policies, but restricted-shaped anyway.
@@ -21,10 +27,17 @@ kind: ConfigMap
 metadata: {name: sink, namespace: lab-sink}
 data:
   sink.py: |
-    import asyncio, email, email.policy, json, sys, time
+    import asyncio, email, email.policy, json, os, sys, time
 
     def log(rec):
-        print(json.dumps(rec), flush=True)
+        line = json.dumps(rec)
+        print(line, flush=True)
+        # On disk before the 250, so a message the server was told is
+        # delivered is never missing from the file
+        with open("/data/received.jsonl", "a") as f:
+            f.write(line + "\n")
+            f.flush()
+            os.fsync(f.fileno())
 
     async def session(reader, writer):
         peer = writer.get_extra_info("peername")
@@ -89,18 +102,27 @@ data:
 
     asyncio.run(main())
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: sink, namespace: lab-sink}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: sink, namespace: lab-sink}
 spec:
   replicas: 1
+  # One pod at a time on the volume
+  strategy: {type: Recreate}
   selector: {matchLabels: {app: lab-sink}}
   template:
     metadata: {labels: {app: lab-sink}}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
-      securityContext: {runAsNonRoot: true, runAsUser: 2000, runAsGroup: 2000, seccompProfile: {type: RuntimeDefault}}
+      securityContext: {runAsNonRoot: true, runAsUser: 2000, runAsGroup: 2000, fsGroup: 2000, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: sink
           image: IMAGE
@@ -110,8 +132,10 @@ spec:
           readinessProbe: {tcpSocket: {port: smtp}, periodSeconds: 2}
           resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {memory: 128Mi}}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
-          volumeMounts: [{name: sink, mountPath: /sink}]
-      volumes: [{name: sink, configMap: {name: sink}}]
+          volumeMounts: [{name: sink, mountPath: /sink}, {name: received, mountPath: /data}]
+      volumes:
+        - {name: sink, configMap: {name: sink}}
+        - {name: received, persistentVolumeClaim: {claimName: sink}}
 ---
 apiVersion: v1
 kind: Service

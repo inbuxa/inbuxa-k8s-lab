@@ -16,8 +16,11 @@
 # mail in, mail out to the sink, IMAP IDLE. The webmail tabs
 # (chart/webmail-tabs.py) run in a pod, as there's no ingress. Chaos is
 # chart/chaos-test.sh with one scenario a day, CHAOS_AFTER seconds into the
-# day (2 h). Reports and state go to SOAK_DIR; a run is resumed, not
-# restarted, by `start` after a stop or a reboot, until it's done.
+# day (2 h), while the watching goes on. Reports and state go to SOAK_DIR,
+# with the run's history from its first minute (soak-watch.py: mail per hour
+# in hourly.jsonl, CPU and memory every 5 min in resources.jsonl); a run is
+# resumed, not restarted, by `start` after a stop or a reboot, until it's
+# done.
 #
 # A shorter run, to try the harness: SOAK_DAY=1800 SOAK_DAYS=2 CHAOS_AFTER=300
 #
@@ -85,6 +88,7 @@ EOF
 start() {
   systemctl --user is-active --quiet "$UNIT" && fail "already running: $0 status"
   mkdir -p "$STATE"
+  local fresh=""
   if [ -f "$STATE/started" ] && [ -f "$STATE/report.md" ]; then
     fail "the run in $STATE is finished; move it away to start another"
   fi
@@ -93,9 +97,16 @@ start() {
     PORTS="${PORTS:-18080}" STATE="$LAB_STATE" "$HERE/../chart/mailcheck.sh" >"$STATE/mailcheck.log" 2>&1 \
       || { tail -20 "$STATE/mailcheck.log"; fail "the install isn't healthy; not starting"; }
     date +%s >"$STATE/started"
+    fresh=1
   fi
   echo "== the webmail tabs"
   tabs_pod
+  # A new run starts its tabs from nothing: a pod left from an earlier run
+  # carries that run's totals
+  if [ -n "$fresh" ]; then
+    "${K[@]}" -n lab-soak rollout restart deploy/soak-tabs >/dev/null
+    "${K[@]}" -n lab-soak rollout status deploy/soak-tabs --timeout=180s >/dev/null
+  fi
   # The soak cluster's settings (vmcluster/soak.env), when they're set
   local extra=() v
   # VMDIR too: NODE_SH and NODE_POWER (cluster.sh) find the machines there
@@ -115,10 +126,24 @@ start() {
 run() {
   set +e
   mkdir -p "$STATE"
-  local started load_pid="" day now since
+  local started load_pid="" chaos_pid="" chaos_day="" day now since
   started="$(cat "$STATE/started")"
   stop_load() { [ -n "$load_pid" ] && kill "$load_pid" 2>/dev/null; wait "$load_pid" 2>/dev/null; }
   trap 'stop_load; exit 0' TERM INT
+  # The chaos runs beside the watching, so what happens during it (the sink
+  # moving, pods replaced) is seen as it happens; its result, once it's done
+  chaos_done() {
+    python3 - "$STATE/chaos.jsonl" "$chaos_day" "$1" "$(date +%s)" <<'PY'
+import json, sys
+path, day, rc, end = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+rows = [json.loads(l) for l in open(path) if l.strip()]
+for r in rows:
+    if r["day"] == day and "end" not in r:
+        r["end"], r["result"] = end, "ok" if rc == 0 else f"FAILED (exit {rc}, see chaos-day-{day}.log)"
+open(path, "w").write("".join(json.dumps(r) + "\n" for r in rows))
+PY
+    chaos_pid="" chaos_day=""
+  }
   while :; do
     if [ -z "$load_pid" ] || ! kill -0 "$load_pid" 2>/dev/null; then
       ACCOUNT=alice@lab.test PASSWORD_FILE="$LAB_STATE/alice.password" \
@@ -134,28 +159,24 @@ run() {
     if [ "$day" -gt 1 ] && [ ! -f "$STATE/day-$((day - 1)).md" ]; then
       python3 "$HERE/soak-watch.py" report "$((day - 1))" >/dev/null 2>>"$STATE/watch.log"
     fi
-    if [ "$day" -gt "$SOAK_DAYS" ]; then
+    if [ -n "$chaos_pid" ] && ! kill -0 "$chaos_pid" 2>/dev/null; then
+      wait "$chaos_pid"
+      chaos_done $?
+    fi
+    if [ "$day" -gt "$SOAK_DAYS" ] && [ -z "$chaos_pid" ]; then
       python3 "$HERE/soak-watch.py" final >/dev/null 2>>"$STATE/watch.log"
       stop_load
       "${K[@]}" -n lab-soak scale deploy/soak-tabs --replicas=0 >/dev/null 2>&1
       exit 0
     fi
     # Today's chaos, once
-    if [ "$since" -ge "$CHAOS_AFTER" ] && [ ! -f "$STATE/chaos-day-$day.log" ]; then
-      local sc="${SCENARIOS[$(( (day - 1) % ${#SCENARIOS[@]} ))]}" t0 rc
-      t0=$(date +%s)
-      printf '{"day": %d, "scenario": "%s", "start": %d}\n' "$day" "$sc" "$t0" >>"$STATE/chaos.jsonl"
-      SCENARIOS="${sc//+/ }" STATE="$LAB_STATE" PORTS=18180 "$HERE/../chart/chaos-test.sh" >"$STATE/chaos-day-$day.log" 2>&1
-      rc=$?
-      python3 - "$STATE/chaos.jsonl" "$day" "$rc" "$(date +%s)" <<'PY'
-import json, sys
-path, day, rc, end = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
-rows = [json.loads(l) for l in open(path) if l.strip()]
-for r in rows:
-    if r["day"] == day and "end" not in r:
-        r["end"], r["result"] = end, "ok" if rc == 0 else f"FAILED (exit {rc}, see chaos-day-{day}.log)"
-open(path, "w").write("".join(json.dumps(r) + "\n" for r in rows))
-PY
+    if [ -z "$chaos_pid" ] && [ "$day" -le "$SOAK_DAYS" ] && [ "$since" -ge "$CHAOS_AFTER" ] \
+       && [ ! -f "$STATE/chaos-day-$day.log" ]; then
+      local sc="${SCENARIOS[$(( (day - 1) % ${#SCENARIOS[@]} ))]}"
+      printf '{"day": %d, "scenario": "%s", "start": %d}\n' "$day" "$sc" "$(date +%s)" >>"$STATE/chaos.jsonl"
+      SCENARIOS="${sc//+/ }" STATE="$LAB_STATE" PORTS=18180 "$HERE/../chart/chaos-test.sh" \
+        >"$STATE/chaos-day-$day.log" 2>&1 &
+      chaos_pid=$! chaos_day=$day
     fi
     sleep 60
   done

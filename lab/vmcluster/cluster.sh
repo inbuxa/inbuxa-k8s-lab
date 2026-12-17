@@ -24,7 +24,8 @@
 #     from any other address is refused, so mail that skips the egress
 #     gateway never arrives, and the soak counts it lost.
 #
-#   lab/vmcluster/cluster.sh up         machines, k3s, Cilium, the egress policy
+#   lab/vmcluster/cluster.sh up         machines, k3s, Cilium, the egress policy,
+#                                       CoreDNS on two nodes
 #   lab/vmcluster/cluster.sh install    then the data layer and the chart (e2e.sh)
 #   lab/vmcluster/cluster.sh status
 #   lab/vmcluster/cluster.sh down       power everything off (disks kept)
@@ -272,6 +273,25 @@ spec:
 EOF
 }
 
+# Cluster DNS on two nodes. k3s runs one CoreDNS; when the node it's on
+# loses power, no pod can resolve a name (the PostgreSQL Service, say) until
+# Kubernetes gives up on the node and starts it elsewhere, about six minutes.
+# k3s's manifest has no replica count and already spreads the pods across
+# nodes, so the count set here stays; the budget keeps a drain from taking
+# both at once.
+coredns() {
+  K -n kube-system scale deploy/coredns --replicas=2 >/dev/null
+  K apply -f - >/dev/null <<EOF
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: coredns, namespace: kube-system}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {k8s-app: kube-dns}}
+EOF
+  K -n kube-system rollout status deploy/coredns --timeout=300s >/dev/null
+}
+
 up() {
   command -v cloud-localds >/dev/null || fail "needs cloud-localds (cloud-image-utils)"
   [ -w /dev/kvm ] || fail "no writable /dev/kvm"
@@ -290,6 +310,7 @@ up() {
   cilium
   K wait node --all --for=condition=Ready --timeout=600s >/dev/null
   egress
+  coredns
   K get nodes -o wide | awk '{print "   " $1, $2, $6}'
   say "up: KUBECONFIG=$KUBECONFIG_FILE kubectl --context $KCTX"
 }

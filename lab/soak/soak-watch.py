@@ -8,10 +8,11 @@
   soak-watch.py final          the whole run, STATE/report.md
 
 collect reads, with kubectl (KCTX):
-  - the sink's log: every message soak-load.py sent out, counted once per
-    delivery (by the sink's own receive time)
+  - what the sink received (chart/mail-sink.yaml keeps it on a volume, as
+    a pod's log is lost with the pod): every message soak-load.py sent
+    out, counted once per delivery
   - the webmail tabs' summaries (chart/webmail-tabs.py, one pod or several
-    over the run, summed)
+    over the run, summed), from this run only
   - every pod in the inbuxa, data, lab-sink and lab-soak namespaces: a pod
     that's new, or a container that restarted, is an event, planned when
     it falls in a chaos window (STATE/chaos.jsonl), unplanned otherwise
@@ -19,6 +20,13 @@ collect reads, with kubectl (KCTX):
 Everything is kept in STATE/watch.json, events in STATE/events.jsonl
 beside soak-load.py's. Reports compare against the snapshot the previous
 day's report took, so each day stands on its own.
+
+For the run's history, from its first minute:
+  - STATE/hourly.jsonl: every running total at the start of each hour
+    (the difference between two lines is that hour's mail)
+  - STATE/resources.jsonl: every RESOURCE_EVERY s (300), each node's and
+    each server and data pod's CPU (millicores) and memory (MiB), from the
+    metrics API (`kubectl top`); nothing when the cluster has none
 """
 import json, os, re, subprocess, sys, time
 
@@ -29,6 +37,10 @@ NAMESPACES = ("inbuxa", "data", "lab-sink", "lab-soak")
 WATCH = os.path.join(STATE_DIR, "watch.json")
 EVENTS = os.path.join(STATE_DIR, "events.jsonl")
 LOST_AFTER = int(os.environ.get("LOST_AFTER", "3600"))  # not there an hour after it was sent
+HOURLY = os.path.join(STATE_DIR, "hourly.jsonl")
+RESOURCES = os.path.join(STATE_DIR, "resources.jsonl")
+RESOURCE_EVERY = int(os.environ.get("RESOURCE_EVERY", "300"))
+RECEIVED = "/data/received.jsonl"  # in the sink pod (chart/mail-sink.yaml)
 
 
 def kubectl(*args):
@@ -72,13 +84,69 @@ def new_lines(W, ns, selector, key):
     return out
 
 
+def sink_lines(W):
+    """What the sink has written to its file since we last looked: whole
+    lines only. Nothing while its pod is away (its node drained or off);
+    the file is still there when it's back."""
+    at = W.setdefault("sink_bytes", 0)
+    # Its size first: a file shorter than what we've read is a new volume
+    r = subprocess.run(["kubectl", "--context", KCTX, "-n", "lab-sink", "exec", "deploy/sink", "--", "sh", "-c",
+                        f'stat -c %s {RECEIVED} && tail -c +$(( $1 + 1 )) {RECEIVED}', "-", str(at)],
+                       capture_output=True, timeout=120)
+    if r.returncode != 0:
+        return []
+    size, _, rest = r.stdout.partition(b"\n")
+    if int(size) < at:
+        W["sink_bytes"] = 0
+        return sink_lines(W)
+    data = rest[:rest.rfind(b"\n") + 1]
+    W["sink_bytes"] = at + len(data)
+    return data.decode("utf-8", "replace").splitlines()
+
+
+def kubectl_top(*args):
+    """`kubectl top` as {name: [millicores, MiB]}; {} without a metrics API."""
+    out = {}
+    for line in kubectl("top", *args, "--no-headers").splitlines():
+        f = line.split()
+        cpu = [int(x[:-1]) for x in f[1:] if re.fullmatch(r"\d+m", x)]
+        mem = [int(x[:-2]) for x in f[1:] if re.fullmatch(r"\d+Mi", x)]
+        if f and cpu and mem:
+            out[f[0]] = [cpu[0], mem[0]]
+    return out
+
+
+def history(W, c, now):
+    """hourly.jsonl and resources.jsonl, from the run's first minute."""
+    try:
+        started = float(open(os.path.join(STATE_DIR, "started")).read())
+    except (OSError, ValueError):
+        return
+    hour = int((now - started) // 3600)
+    if hour > W.get("hour", -1):
+        with open(HOURLY, "a") as f:
+            f.write(json.dumps({"hour": hour, "at": round(now), **c}) + "\n")
+        W["hour"] = hour
+    if now - W.get("resources_at", 0) >= RESOURCE_EVERY - 30:  # collect runs about once a minute
+        rec = {"at": round(now), "nodes": kubectl_top("nodes"),
+               "pods": {f"{ns}/{n}": v for ns in ("inbuxa", "data") for n, v in kubectl_top("pods", "-n", ns).items()}}
+        if rec["nodes"] or rec["pods"]:
+            with open(RESOURCES, "a") as f:
+                f.write(json.dumps(rec) + "\n")
+        W["resources_at"] = now
+
+
 def collect():
     W = load(WATCH, {"since": {}, "out": {}, "tabs": {}, "pods": {}, "first": True})
     load_state = load(os.path.join(STATE_DIR, "load.json"), {})
     run = load_state.get("run")
+    try:
+        started = float(open(os.path.join(STATE_DIR, "started")).read())
+    except (OSError, ValueError):
+        started = 0
 
     # The sink: each soak message that reached it
-    for _, text in new_lines(W, "lab-sink", "app=lab-sink", "sink"):
+    for text in sink_lines(W):
         try:
             rec = json.loads(text)
         except ValueError:
@@ -89,11 +157,14 @@ def collect():
             if W["out"][m.group(1)] == 2:
                 event("out-twice", f"out {m.group(1)} reached the sink again")
 
-    # The webmail tabs: the latest summary of each pod
+    # The webmail tabs: the latest summary of each pod. A tabs pod left
+    # running from an earlier run has that run's totals; they don't count.
     for pod, text in new_lines(W, "lab-soak", "app=soak-tabs", "tabs"):
         try:
             rec = json.loads(text)
         except ValueError:
+            continue
+        if rec.get("at", started) < started:
             continue
         for e in rec.get("errors", []):
             event("webmail", f"{pod.split('/')[-1]}: {e}", rec.get("at"))
@@ -122,6 +193,8 @@ def collect():
         if uid not in seen:
             event("pod-gone", p["name"], now)
     W["pods"], W["first"] = seen, False
+    save(WATCH, W)
+    history(W, counters()[0], now)
     save(WATCH, W)
 
 
@@ -224,7 +297,7 @@ def report(day):
         f"| Webmail tabs | {d.get('web_requests', 0)} requests, {d.get('web_failed', 0)} failed, "
         f"{d.get('web_streams', 0)} streams ({d.get('web_cut_off', 0)} cut off), {d.get('web_signins', 0)} sign-ins |",
         f"| Restarts | {len(unplanned)} unplanned, {len(restarts) - len(unplanned)} during chaos |",
-        f"| Load generator | started {d.get('load_starts', 0)} more time(s) |",
+        f"| Load generator | restarted {d.get('load_starts', 0) - (1 if day == 1 else 0)} time(s) |",
         "",
         "## Chaos",
         "",
